@@ -1,234 +1,157 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
-from PIL import Image
 
-from src.datasets import inspect_vision_folder, list_vision_datasets, load_vision_data
-from src.evaluation import verdict_label
-from src.experiments import (
-    SAVED_MODELS_DIR,
-    BenchmarkResult,
-    BenchmarkService,
-    ModelStore,
-    slugify_id,
+from app.components import render_evaluation_panel, render_training_curves, render_vision_tester
+from src.cnn import CNN
+from src.metrics import evaluate_model
+from src.mlp import MLP
+from src.trainer import train_model
+from src.vision_data import (
+    extract_vision_zip,
+    inspect_vision_folder,
+    list_vision_datasets,
+    load_vision_bundle,
 )
-from src.visualization import feature_maps_figure, history_figure, prediction_grid
 
-# === Member 2: Vision Folder Picker & Result Grid ===
+# === Member 2: Secondary GUI — Vision Data Picker & Augmentation Config ===
 
 
-def _pick_vision_folder() -> Path | None:
-    mode = st.segmented_control(
-        "Dataset source",
-        ["Folder datasets", "Custom folder path"],
-        default="Folder datasets",
-        required=True,
-        key="vis_src",
+def _render_vision_data_config() -> tuple[Path, str, dict[str, Any]] | None:
+    folders = list_vision_datasets()
+    c_src, c_up = st.columns(2)
+    selected = c_src.selectbox(
+        "Dataset (data/vision)", folders, format_func=lambda p: p.name, key="vis_folder"
     )
-    if mode == "Folder datasets":
-        folders = list_vision_datasets()
-        if not folders:
-            st.warning("No image class folders found in `data/vision/`.")
+    uploaded_zip = c_up.file_uploader("Or upload image dataset (.zip)", type="zip", key="vis_zip")
+
+    if uploaded_zip is not None:
+        try:
+            folder_path = extract_vision_zip(uploaded_zip.getvalue())
+            ds_name = uploaded_zip.name
+        except Exception as exc:
+            st.error(f"Could not extract zip archive: {exc}")
             return None
-        return st.selectbox(
-            "Image dataset (`data/vision/`)",
-            folders,
-            format_func=lambda p: p.name,
-            key="vis_folder",
-        )
-
-    raw_path = st.text_input("Local folder path (<root>/<class>/*.png)", key="vis_custom_path")
-    if not raw_path.strip():
-        st.info("Enter a directory containing one subfolder per class.")
+    elif selected is not None:
+        folder_path, ds_name = selected, selected.name
+    else:
+        st.info("Add class-organized image folders inside data/vision/ or upload a .zip.")
         return None
-    return Path(raw_path.strip())
+
+    try:
+        info = inspect_vision_folder(folder_path)
+    except ValueError as exc:
+        st.error(str(exc))
+        return None
+
+    counts_text = ", ".join(f"{k}: {v}" for k, v in info["class_counts"].items())
+    st.caption(
+        f"Detected `{ds_name}` — **{info['total_images']} images** across "
+        f"**{len(info['class_counts'])} classes** ({counts_text})"
+    )
+    d1, d2, d3, d4 = st.columns(4)
+    image_size = int(d1.selectbox("Image size", [32, 64], key="vis_size"))
+    batch_size = int(d2.selectbox("Batch size", [16, 32], index=1, key="vis_bs"))
+    split_lbl = d3.selectbox(
+        "Split (Train / Val / Test)", ["70 / 15 / 15", "80 / 10 / 10"], key="vis_split"
+    )
+    augmentation = d4.selectbox(
+        "Data Augmentation", ["None", "Horizontal Flip", "Flip + Rotation"], key="vis_aug"
+    )
+    cfg = {
+        "image_size": image_size,
+        "batch_size": batch_size,
+        "augmentation": augmentation,
+        "val_test_ratio": 0.30 if split_lbl == "70 / 15 / 15" else 0.20,
+    }
+    return folder_path, ds_name, cfg
 
 
-def _render_vision_result(result: BenchmarkResult, label: str) -> None:
-    m = result.metrics
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Test Accuracy", f"{m.get('accuracy', 0):.4f}")
-    c2.metric("F1 Score", f"{m.get('f1', 0):.4f}")
-    c3.metric("Val Loss", f"{m['val_loss']:.4f}")
-    c4.metric("Parameters", f"{m['parameters']:,}")
-    c5.metric("Status", verdict_label(m))
-
-    for msg in m.get("diagnostics", []):
-        st.warning(msg)
-
-    if result.samples is not None and len(result.samples) > 0:
-        stats = result.normalization_stats or {}
-        st.plotly_chart(
-            prediction_grid(
-                result.samples,
-                result.targets,
-                result.predictions,
-                result.class_names or [],
-                stats.get("mean"),
-                stats.get("std"),
-            ),
-            width="stretch",
-            key=f"vis_grid_{label}",
-        )
-    if result.layer_summary:
-        with st.expander(f"{label} layer summary"):
-            st.dataframe(pd.DataFrame(result.layer_summary), width="stretch", hide_index=True)
-
-
-# === Member 4: Vision Configs, Training & Live Image Tester ===
+# === Member 4: Secondary GUI — CNN/MLP Controls, Layer Summary & Run ===
 
 
 def render_vision_view() -> None:
-    folder = _pick_vision_folder()
-    if folder is None:
+    picked = _render_vision_data_config()
+    if picked is None:
         return
-    try:
-        info = inspect_vision_folder(folder)
-    except Exception as exc:
-        st.error(f"Could not inspect folder: {exc}")
-        return
+    folder_path, ds_name, cfg = picked
 
-    with st.container(border=True):
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Dataset", info.name)
-        c2.metric("Classes", len(info.class_names))
-        c3.metric("Total Images", f"{len(info.samples):,}")
-        ch_lbl = "Grayscale (1ch)" if info.in_channels == 1 else "RGB (3ch)"
-        c4.metric("Shape", f"{info.image_size[0]}×{info.image_size[1]} {ch_lbl}")
-        st.caption("Classes: " + ", ".join(f"`{k}` ({v})" for k, v in info.class_counts.items()))
-
-    run_mode = st.segmented_control(
-        "Run mode",
-        ["Compare MLP vs. CNN", "Single CNN", "Single MLP"],
-        default="Compare MLP vs. CNN",
-        required=True,
-        key="vis_mode",
-    )
+    st.markdown("**Model & Training (CNN vs. Flattened MLP)**")
     c1, c2, c3, c4 = st.columns(4)
-    epochs = c1.slider("Epochs", 3, 25, 10, key="vis_epochs")
-    max_samples = c2.slider(
-        "Max images", 120, 2400, min(800, len(info.samples)), step=80, key="vis_max"
-    )
-    batch_size = c3.select_slider("Batch size", [16, 32, 64, 128], value=64, key="vis_bs")
-    lr = c4.select_slider("Learning rate", [0.0005, 0.001, 0.003, 0.005], value=0.001, key="vis_lr")
+    arch = c1.selectbox("Model", ["CNN", "MLP (Flattened)"], key="vis_arch")
+    epochs = int(c2.number_input("Epochs", 1, 50, 10, key="vis_epochs"))
+    lr = float(c3.number_input("Learning rate", 1e-5, 1.0, 0.001, format="%.5f", key="vis_lr"))
+    weight_decay = float(c4.selectbox("L2 Weight Decay", [0.0, 1e-4, 1e-3, 1e-2], key="vis_wd"))
+    c5, c6 = st.columns(2)
+    dropout = float(c5.slider("Dropout", 0.0, 0.6, 0.2, 0.05, key="vis_dropout"))
+    early_stopping = c6.checkbox("Early Stopping (patience=5)", value=False, key="vis_es")
 
-    c5, c6, c7, c8 = st.columns(4)
-    dropout = c5.slider("Dropout", 0.0, 0.5, 0.15, 0.05, key="vis_do")
-    weight_decay = c6.select_slider(
-        "L2 Weight Decay", [0.0, 1e-4, 1e-3, 1e-2], value=0.0, key="vis_wd"
-    )
-    base_ch = c7.select_slider(
-        "CNN Base Filters", [8, 16, 32], value=16, key="vis_ch", disabled=(run_mode == "Single MLP")
-    )
-    mlp_str = c8.text_input(
-        "MLP Hidden", "128, 64", key="vis_mlp_h", disabled=(run_mode == "Single CNN")
-    )
-    mlp_hidden = [int(x.strip()) for x in mlp_str.split(",") if x.strip().isdigit()] or [128, 64]
+    if st.button("Train & Evaluate", type="primary", key="vis_run"):
+        try:
+            with st.spinner(f"Training {arch}..."):
+                bundle = load_vision_bundle(folder_path, **cfg)
+                img_size = bundle.image_size
+                if arch == "CNN":
+                    model: CNN | MLP = CNN(bundle.num_classes, bundle.in_channels, dropout=dropout)
+                else:
+                    model = MLP(
+                        bundle.in_channels * img_size * img_size,
+                        [128, 64],
+                        bundle.num_classes,
+                        dropout=dropout,
+                        flatten=True,
+                    )
+                train_out = train_model(
+                    model,
+                    bundle.train_loader,
+                    bundle.val_loader,
+                    task="classification",
+                    epochs=epochs,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    early_stopping=early_stopping,
+                )
+                result = evaluate_model(
+                    train_out, bundle.test_loader, "classification", bundle.class_names
+                )
+        except ValueError as exc:
+            st.error(f"Configuration error: {exc}")
+            return
+        st.session_state["vis_state"] = {
+            "bundle": bundle,
+            "result": result,
+            "name": ds_name,
+            "arch": arch,
+        }
+        st.session_state["vis_test_idx"] = 0
 
-    cb1, cb2 = st.columns(2)
-    augment = cb1.checkbox("Train Augmentation", value=False, key="vis_aug")
-    early_stop = cb2.checkbox("Early Stopping (patience=5)", value=False, key="vis_es")
+    state = st.session_state.get("vis_state")
+    if state is None:
+        return
 
-    def _vis_key(model_label: str) -> str:
-        arch = f"ch={base_ch}" if model_label == "CNN" else f"h={mlp_hidden}"
-        aug_tag = " aug" if augment else ""
-        es_tag = " es" if early_stop else ""
-        return (
-            f"{info.name} | {model_label} | ep={epochs} lr={lr} "
-            f"do={dropout} wd={weight_decay} {arch}{aug_tag}{es_tag}"
-        )
-
-    if st.button(
-        "Train Vision Model(s)",
-        type="primary",
-        icon=":material/rocket_launch:",
-        key="vis_train_btn",
-    ):
-        svc = BenchmarkService()
-        store = ModelStore(SAVED_MODELS_DIR)
-        exps = st.session_state.setdefault("experiments", {})
-        if run_mode == "Compare MLP vs. CNN":
-            pair = svc.compare_vision(
-                folder,
-                augment=augment,
-                batch_size=batch_size,
-                max_samples=max_samples,
-                epochs=epochs,
-                learning_rate=lr,
-                dropout=dropout,
-                weight_decay=weight_decay,
-                early_stopping=early_stop,
-                base_channels=base_ch,
-                mlp_hidden=mlp_hidden,
-            )
-            for m_name, res in pair.items():
-                vis_key = _vis_key(m_name)
-                res.config["display_name"] = vis_key
-                exps[vis_key] = res
-                store.save(slugify_id(vis_key), res.config, res.history, res.metrics, res.model)
-            st.session_state["last_vision"] = pair
-            st.toast(f"Saved {len(pair)} vision experiments to disk.")
+    bundle, result = state["bundle"], state["result"]
+    sc = bundle.split_counts
+    st.divider()
+    st.caption(
+        f"Dataset: `{state['name']}` | Model: `{state['arch']}` | "
+        f"Image size: `{bundle.image_size}x{bundle.image_size}` | "
+        f"Augmentation: `{bundle.augmentation}` | "
+        f"Split: `{sc['train']} train / {sc['val']} val / {sc['test']} test`"
+    )
+    render_evaluation_panel(result, "classification", bundle.class_names)
+    render_training_curves(result["history"], "classification")
+    with st.expander(f"{state['arch']} Layer Summary"):
+        model_obj = result["model"]
+        if isinstance(model_obj, CNN):
+            rows = model_obj.layer_summary(bundle.image_size)
         else:
-            m_key = "cnn" if run_mode == "Single CNN" else "mlp"
-            loaders = load_vision_data(
-                folder, batch_size=batch_size, max_samples=max_samples, augment=augment
+            rows = model_obj.layer_summary(
+                (bundle.in_channels, bundle.image_size, bundle.image_size)
             )
-            res = svc.run_vision_model(
-                m_key,
-                loaders,
-                dataset_label=info.name,
-                epochs=epochs,
-                learning_rate=lr,
-                dropout=dropout,
-                weight_decay=weight_decay,
-                early_stopping=early_stop,
-                base_channels=base_ch,
-                mlp_hidden=mlp_hidden,
-            )
-            vis_key = _vis_key(m_key.upper())
-            res.config["display_name"] = vis_key
-            exps[vis_key] = res
-            store.save(slugify_id(vis_key), res.config, res.history, res.metrics, res.model)
-            st.session_state["last_vision"] = {m_key.upper(): res}
-            st.toast(f"Saved experiment: {vis_key}")
-
-    last = st.session_state.get("last_vision")
-    if last:
-        if len(last) > 1:
-            mlp_p = last["MLP"].metrics["parameters"]
-            cnn_p = max(1, last["CNN"].metrics["parameters"])
-            st.info(
-                f"CNN uses **{mlp_p / cnn_p:.1f}× fewer parameters** than flattened MLP "
-                f"(`{cnn_p:,}` vs `{mlp_p:,}`)."
-            )
-        st.plotly_chart(
-            history_figure({k: v.history for k, v in last.items()}, "val_accuracy"),
-            width="stretch",
-            key="vis_hist",
-        )
-        tabs = st.tabs(list(last.keys()))
-        for tab, (lbl, res) in zip(tabs, last.items()):
-            with tab:
-                _render_vision_result(res, lbl)
-
-        test_model_key = "CNN" if "CNN" in last else next(iter(last))
-        with st.expander("Test trained model on an uploaded image", expanded=True):
-            up_img = st.file_uploader(
-                "Upload an image (PNG/JPG)", type=["png", "jpg", "jpeg"], key="vis_test_up"
-            )
-            if up_img is not None:
-                img = Image.open(up_img)
-                out = BenchmarkService.predict_single_image(last[test_model_key], img)
-                col_i, col_p = st.columns([1, 2])
-                col_i.image(img, caption=f"Prediction: {out['predicted_class']}", width=160)
-                col_p.json(out["probabilities"])
-                if "feature_maps" in out:
-                    for idx, (block_title, fmap_tensor) in enumerate(out["feature_maps"].items()):
-                        st.plotly_chart(
-                            feature_maps_figure(fmap_tensor, title=block_title),
-                            width="stretch",
-                            key=f"vis_fmaps_{test_model_key}_{idx}",
-                        )
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.divider()
+    render_vision_tester(bundle, result["model"])

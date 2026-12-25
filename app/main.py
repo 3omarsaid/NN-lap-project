@@ -1,48 +1,25 @@
+# === Member 7: Secondary GUI — App Shell & Layout ===
 from __future__ import annotations
+
+import sys
+from pathlib import Path
 
 import streamlit as st
 
-from app.views.comparison import render_comparison_view
-from app.views.tabular import render_tabular_view
-from app.views.vision import render_vision_view
-from src.training import get_device_label
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-st.set_page_config(
-    page_title="NeuroBenchmark Lab — PyTorch Deep Learning Workbench",
-    page_icon=":material/neurology:",
-    layout="wide",
-)
+from app.views.tabular import render_tabular_view  # noqa: E402
+from app.views.vision import render_vision_view  # noqa: E402
+from src.trainer import get_device_label  # noqa: E402
 
-device_label = get_device_label()
+st.set_page_config(page_title="Deep Learning PoC", layout="wide")
+st.title("Deep Learning PoC")
+st.caption(f"7-member balanced PyTorch workbench | Compute: {get_device_label()}")
 
-with st.sidebar:
-    st.header("NeuroBenchmark Lab", anchor=False)
-    st.caption("PyTorch architecture & generalization lab")
-    st.badge(
-        f"Compute: {device_label}",
-        icon=":material/memory:",
-        color="green" if "CUDA" in device_label else "blue",
-    )
-    st.markdown(
-        "- **Tabular & Overfitting:** Generic CSV loader + MLP + Dropout, L2 & Early Stopping.\n"
-        "- **Vision (MLP vs. CNN):** Generic image-folder loader + spatial feature maps.\n"
-        "- **Compare & Export:** Rank models on the same dataset, "
-        "test the winner, and export `.pt`."
-    )
-
-st.title(":material/neurology: NeuroBenchmark Lab", anchor=False)
-st.caption(f"Generic PyTorch Deep Learning Lab | Compute: {device_label}")
-
-tab_tabular, tab_vision, tab_compare = st.tabs(
-    [
-        ":material/table_chart: Tabular & Overfitting",
-        ":material/image_search: Vision: MLP vs. CNN",
-        ":material/compare_arrows: Compare & Export Best Model",
-    ]
-)
+tab_tabular, tab_vision = st.tabs(["Tabular (MLP & Regularization)", "Vision (CNN vs MLP)"])
 with tab_tabular:
     render_tabular_view()
 with tab_vision:
     render_vision_view()
-with tab_compare:
-    render_comparison_view()
